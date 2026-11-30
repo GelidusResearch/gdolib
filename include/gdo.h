@@ -221,8 +221,6 @@ extern "C"
         gpio_num_t uart_tx_pin;           // UART TX pin
         gpio_num_t uart_rx_pin;           // UART RX pin
         gpio_num_t obst_in_pin;           // Obstruction input pin
-        gpio_num_t rf_tx_pin;             // RF TX pin
-        gpio_num_t rf_rx_pin;             // RF RX pin
         gpio_num_t dc_open_pin;           // dry contact open sensor input pin
         gpio_num_t dc_close_pin;          // dry contact close sensor input pin
         gpio_num_t dc_toggle_pin;         // dry contact toggle input pin
