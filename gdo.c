@@ -1749,7 +1749,7 @@ static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd)
  * @param pin The GPIO pin number
  * @return ESP_OK on success, or return code from queue_command()
  */
-static esp_err_t gdo_dc_toggle_pin(gpio_num_t pin)
+static esp_err_t gdo_dc_pulse_pin(gpio_num_t pin)
 {
   esp_err_t err = queue_command(pin, 1, 0, 0);
   if (err == ESP_OK)
@@ -2775,16 +2775,16 @@ inline static esp_err_t send_door_action_dc(gdo_door_action_t action)
   {
   case GDO_DOOR_ACTION_OPEN:
     if (g_config.dc_discrete_open_pin != GPIO_NUM_NC)
-      gdo_dc_toggle_pin(g_config.dc_discrete_open_pin);
-    gdo_dc_toggle_pin(g_config.uart_tx_pin);
+      gdo_dc_pulse_pin(g_config.dc_discrete_open_pin);
+    gdo_dc_pulse_pin(g_config.uart_tx_pin);
     break;
   case GDO_DOOR_ACTION_CLOSE:
     if (g_config.dc_discrete_close_pin != GPIO_NUM_NC)
-      gdo_dc_toggle_pin(g_config.dc_discrete_close_pin);
-    gdo_dc_toggle_pin(g_config.uart_tx_pin);
+      gdo_dc_pulse_pin(g_config.dc_discrete_close_pin);
+    gdo_dc_pulse_pin(g_config.uart_tx_pin);
     break;
   default:
-    gdo_dc_toggle_pin(g_config.uart_tx_pin);
+    gdo_dc_pulse_pin(g_config.uart_tx_pin);
     break;
   }
   return ESP_OK;
