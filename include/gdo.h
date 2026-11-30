@@ -223,7 +223,7 @@ extern "C"
         gpio_num_t obst_in_pin;           // Obstruction input pin
         gpio_num_t dc_open_pin;           // dry contact open sensor input pin
         gpio_num_t dc_close_pin;          // dry contact close sensor input pin
-        gpio_num_t dc_toggle_pin;         // dry contact toggle input pin
+        gpio_num_t dc_toggle_pin;         // dry contact light toggle input pin
         gpio_num_t dc_discrete_open_pin;  // dry contact open door output pin
         gpio_num_t dc_discrete_close_pin; // dry contact close door output pin
         uint32_t dc_debounce_ms;          // dry contact debounce timer duration in milliseconds.

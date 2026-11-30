@@ -179,6 +179,7 @@ esp_err_t gdo_init(const gdo_config_t *config)
                                GPIO_IS_VALID_GPIO_OR_NC(config->obst_in_pin) &&                   // optional
                                GPIO_IS_VALID_GPIO_OR_NC(config->dc_open_pin) &&                   // optional
                                GPIO_IS_VALID_GPIO_OR_NC(config->dc_close_pin) &&                  // optional
+                               GPIO_IS_VALID_GPIO_OR_NC(config->dc_toggle_pin) &&                 // optional
                                GPIO_IS_VALID_OUTPUT_GPIO_OR_NC(config->dc_discrete_open_pin) &&   // optional
                                GPIO_IS_VALID_OUTPUT_GPIO_OR_NC(config->dc_discrete_close_pin);    // optional
 
@@ -202,11 +203,18 @@ esp_err_t gdo_init(const gdo_config_t *config)
     g_config.dc_open_pin = GPIO_NUM_NC;
   if (g_config.dc_close_pin == 0)
     g_config.dc_close_pin = GPIO_NUM_NC;
+  if (g_config.dc_toggle_pin == 0)
+    g_config.dc_toggle_pin = GPIO_NUM_NC;
   if (g_config.dc_discrete_open_pin == 0)
     g_config.dc_discrete_open_pin = GPIO_NUM_NC;
   if (g_config.dc_discrete_close_pin == 0)
     g_config.dc_discrete_close_pin = GPIO_NUM_NC;
 #endif // GDO_ALLOW_GPIO_NUM_0
+
+  if (g_config.dc_toggle_pin != GPIO_NUM_NC)
+  {
+    ESP_LOGW(TAG, "Dry contact light toggle pin configured, but currently not implemented");
+  }
 
   // Initialize a default dry contact debounce if not set.
   if (g_config.dc_debounce_ms == 0)
