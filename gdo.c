@@ -151,6 +151,10 @@ static DoorHistory closeHistory = {GDO_MAX_HISTORY, 0, {0}};
 #define OPEN_HISTORY(n) (openHistory.duration[(openHistory.count + GDO_MAX_HISTORY - (n)) % GDO_MAX_HISTORY])
 #define CLOSE_HISTORY(n) (closeHistory.duration[(closeHistory.count + GDO_MAX_HISTORY - (n)) % GDO_MAX_HISTORY])
 
+#define PROTOCOL_IS_UNKNOWN(p) ((p) == GDO_PROTOCOL_UNKNOWN)
+#define PROTOCOL_IS_DRY_CONTACT(p) ((p) == GDO_PROTOCOL_DRY_CONTACT) // TODO / MAYBE? add GDO_PROTOCOL_DRY_CONTACT_WITH_ENCODER
+#define PROTOCOL_IS_SEC_PLUS_V1(p) (((p) == GDO_PROTOCOL_SEC_PLUS_V1) || ((p) == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL))
+#define PROTOCOL_IS_SEC_PLUS_V2(p) ((p) == GDO_PROTOCOL_SEC_PLUS_V2)
 
 /******************************* PUBLIC API FUNCTIONS **********************************/
 
@@ -292,7 +296,7 @@ esp_err_t gdo_init(const gdo_config_t *config)
       return err;
     }
   }
-  else if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT && g_config.obst_in_pin == GPIO_NUM_NC && !g_config.obst_from_status)
+  else if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol) && g_config.obst_in_pin == GPIO_NUM_NC && !g_config.obst_from_status)
   {
     // dry contact protocol requires either obstruction sensor input pin or obst_from_status
     ESP_LOGE(TAG, "Failed to initialize GDOLIB... dry contact protocol requires either obstruction sensor GPIO pin or obst_from_status enabled");
@@ -322,7 +326,7 @@ esp_err_t gdo_init(const gdo_config_t *config)
     }
   }
 
-  if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
+  if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
   {
     // Need to setup the pins we will use for dry-contact output
     gpio_config_t io_conf = {
@@ -913,7 +917,7 @@ esp_err_t gdo_light_on_check(bool check)
 {
   esp_err_t err = ESP_OK;
 
-  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
+  if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
   {
     // Sec+1.0 is a toggle, so we need to know current light state (if we care)
     if (!check || g_status.light != GDO_LIGHT_STATE_ON)
@@ -952,7 +956,7 @@ esp_err_t gdo_light_off_check(bool check)
 {
   esp_err_t err = ESP_OK;
 
-  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
+  if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
   {
     // Sec+1.0 is a toggle, so we need to know current light state (if we care)
     if (!check || g_status.light != GDO_LIGHT_STATE_OFF)
@@ -1015,7 +1019,7 @@ esp_err_t gdo_lock(void)
     return ESP_OK;
   }
 
-  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
+  if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
   {
     return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
   }
@@ -1037,7 +1041,7 @@ esp_err_t gdo_unlock(void)
     return ESP_OK;
   }
 
-  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
+  if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
   {
     return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
   }
@@ -1300,7 +1304,7 @@ esp_err_t gdo_set_min_command_interval(uint32_t ms)
 static void gdo_sync_task(void *arg)
 {
   bool synced = true;
-  if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
+  if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
   {
     ESP_LOGI(TAG, "SYNC TASK: Dry contact protocol, no sync needed");
     goto done;
@@ -1435,7 +1439,7 @@ done:
     g_status.synced = synced;
 
     if (synced) {
-        if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL) {
+        if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol)) {
             g_status.toggle_only = true;
         }
     } else if (!g_protocol_forced) {
@@ -1802,7 +1806,7 @@ static esp_err_t queue_command(gdo_command_t command, uint8_t nibble,
 
   // if we are here without a protocol defined then V1 testing failed, proceed
   // with v2
-  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2)
+  if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol))
   {
     uint64_t cmd = command;
     uint64_t fixed = ((cmd & ~0xff) << 24) | g_status.client_id;
@@ -1817,7 +1821,7 @@ static esp_err_t queue_command(gdo_command_t command, uint8_t nibble,
 
     g_status.rolling_code = (g_status.rolling_code + 1) & 0xfffffff;
   }
-  else if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
+  else if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
   {
     message.packet[0] = command;
     message.packet[1] = nibble; // what to set pin too
@@ -1847,7 +1851,7 @@ static esp_err_t transmit_packet(uint8_t *packet)
 {
   esp_err_t err = ESP_OK;
 
-  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2)
+  if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol))
   {
     // The packet transmission needs to start with a break, which is a low
     // signal for approximately 13 bit times. Since the UART driver does not
@@ -1897,7 +1901,7 @@ static esp_err_t transmit_packet(uint8_t *packet)
     // flush the rx buffer since it will now have the data we just sent.
     err = uart_flush_input(g_config.uart_num);
   }
-  else if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
+  else if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
   {
     // packet[0] is the GPIO pin number
     // packet[1] is what to set the pin to.
@@ -2204,7 +2208,7 @@ static void gdo_main_task(void *arg)
       {
       case UART_BREAK:
         // All messages from the GDO start with a break if using V2 protocol.
-        if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2)
+        if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol))
         {
           ++rx_pending;
         }
@@ -2213,7 +2217,7 @@ static void gdo_main_task(void *arg)
       {
         uint16_t rx_packet_size = event.uart_event.size;
         // Only auto-detect protocol if not already determined
-        if (g_status.protocol == GDO_PROTOCOL_UNKNOWN)
+        if (PROTOCOL_IS_UNKNOWN(g_status.protocol))
         {
           if (rx_packet_size == 2)
           {
@@ -2232,7 +2236,7 @@ static void gdo_main_task(void *arg)
           }
         }
 
-        if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2)
+        if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol))
         {
           if (!rx_pending)
           {
@@ -2304,7 +2308,7 @@ static void gdo_main_task(void *arg)
             --rx_pending;
           }
         }
-        else if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
+        else if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
         {
           ESP_LOGV(TAG, "RX Secplus V1 data packet; %u bytes", rx_packet_size);
           int bytes_read = uart_read_bytes(g_config.uart_num, rx_buffer + rx_buf_index, rx_packet_size, 0);
@@ -2432,13 +2436,13 @@ static void gdo_main_task(void *arg)
 
         if (err != ESP_OK)
         {
-          ESP_LOGE(TAG, "Failed to TX message: %s - %s", g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ? cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd), esp_err_to_name(err));
+          ESP_LOGE(TAG, "Failed to TX message: %s - %s", PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol) ? cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd), esp_err_to_name(err));
           // TODO: send message to app about the failure
         }
         else if (g_status.protocol != GDO_PROTOCOL_DRY_CONTACT)
         {
           // if dry contact then last_tx_time and send command is irrelevant
-          if ((g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL) &&
+          if ((PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol)) &&
               (tx_message.cmd == (gdo_command_t)V1_CMD_QUERY_DOOR_STATUS || tx_message.cmd == (gdo_command_t)V1_CMD_QUERY_OTHER_STATUS || tx_message.cmd == (gdo_command_t)V1_CMD_OBSTRUCTION))
           {
             // Log verbose if query or obstruction request, as they are sent as part of wall panel emulation and would fill up the log
@@ -2446,7 +2450,7 @@ static void gdo_main_task(void *arg)
           }
           else
           {
-            ESP_LOGI(TAG, "Sent command: %s", g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ? cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd));
+            ESP_LOGI(TAG, "Sent command: %s", PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol) ? cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd));
           }
           last_tx_time = esp_timer_get_time() / 1000;
         }
@@ -2657,7 +2661,7 @@ static void update_door_state(const gdo_door_state_t door_state)
     {
       // V1 doors with dry-contact sensors are susceptible to wire noise causing brief
       // spurious stopped signals. Debounce required.
-      if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
+      if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
       {
         uint32_t time_moving_ms = (uint32_t)(esp_timer_get_time() / 1000) - g_door_start_moving_ms;
         if (time_moving_ms > 500)
@@ -2686,7 +2690,7 @@ static void update_door_state(const gdo_door_state_t door_state)
     else if (door_state == GDO_DOOR_STATE_CLOSED)
     {
       g_status.door_position = 10000;
-      if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 && g_status.door != GDO_DOOR_STATE_CLOSED)
+      if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol) && g_status.door != GDO_DOOR_STATE_CLOSED)
       {
         // Only update openings if status is changing to closed (ie, not steady state closed)
         get_openings();
@@ -2719,8 +2723,7 @@ static void update_door_state(const gdo_door_state_t door_state)
   // Notify sync task once the door state is known during V1 detection, after g_status.door is updated
   // so the sync task never reads a stale UNKNOWN state.
   if (previous_door_state == GDO_DOOR_STATE_UNKNOWN &&
-      door_state != GDO_DOOR_STATE_UNKNOWN &&
-      (g_status.protocol == GDO_PROTOCOL_UNKNOWN || (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)) &&
+      door_state != GDO_DOOR_STATE_UNKNOWN && (PROTOCOL_IS_UNKNOWN(g_status.protocol) || PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol)) &&
       gdo_sync_task_handle)
   {
     xTaskNotifyGive(gdo_sync_task_handle);
@@ -2797,11 +2800,11 @@ inline static esp_err_t send_door_action_dc(gdo_door_action_t action)
 inline static esp_err_t send_door_action(gdo_door_action_t action)
 {
   esp_err_t err = ESP_OK;
-  if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
+  if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
   {
     return send_door_action_dc(action);
   }
-  else if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
+  else if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
   {
     return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_DOOR_PRESS);
   }
@@ -2894,7 +2897,7 @@ inline static void update_learn_state(gdo_learn_state_t learn_state)
     ESP_LOGD(TAG, "Learn state: %s", gdo_learn_state_to_string(learn_state));
     g_status.learn = learn_state;
     send_event(GDO_CB_EVENT_LEARN);
-    if (learn_state == GDO_LEARN_STATE_INACTIVE && g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2)
+    if (learn_state == GDO_LEARN_STATE_INACTIVE && PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol))
     {
       get_paired_devices(GDO_PAIRED_DEVICE_TYPE_ALL);
     }
@@ -3026,7 +3029,7 @@ inline static void update_motion_state(gdo_motion_state_t motion_state)
     // function is called from the main thread (same thread as all other callbacks).
     queue_event((gdo_event_t){GDO_EVENT_MOTION_UPDATE});
 
-    if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 && motion_state == GDO_MOTION_STATE_DETECTED && g_status.light == GDO_LIGHT_STATE_OFF)
+    if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol) && motion_state == GDO_MOTION_STATE_DETECTED && g_status.light == GDO_LIGHT_STATE_OFF)
     {
       // If motion detected and light is off, then request status to update light state (which may have turned on)
       get_status();
@@ -3581,7 +3584,7 @@ void decode_dry_contact(gdo_contact_type_t contact, uint32_t level)
     }
   }
 
-  if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
+  if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
   {
     if (dryContactDoorOpen)
     {
