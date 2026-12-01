@@ -131,6 +131,14 @@ const char *gdo_protocol_type_str[] = {
     "Unknown 5",
 };
 
+const char *gdo_contact_type_str[] = {
+    "Unknown",
+    "Open",
+    "Close",
+    "Light",
+    "Unknown 4",
+};
+
 const char *cmd_to_string(gdo_command_t cmd)
 {
     switch (cmd)
@@ -323,4 +331,9 @@ const char *gdo_door_action_to_string(gdo_door_action_t action)
 const char *gdo_protocol_type_to_string(gdo_protocol_type_t protocol)
 {
     return gdo_protocol_type_str[min(protocol, GDO_PROTOCOL_MAX)];
+}
+
+const char *gdo_contact_type_to_string(gdo_contact_type_t contact)
+{
+    return gdo_contact_type_str[min(contact, GDO_CONTACT_MAX)];
 }
