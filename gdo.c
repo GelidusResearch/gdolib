@@ -913,7 +913,7 @@ esp_err_t gdo_light_on_check(bool check)
 {
   esp_err_t err = ESP_OK;
 
-  if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
   {
     // Sec+1.0 is a toggle, so we need to know current light state (if we care)
     if (!check || g_status.light != GDO_LIGHT_STATE_ON)
@@ -952,7 +952,7 @@ esp_err_t gdo_light_off_check(bool check)
 {
   esp_err_t err = ESP_OK;
 
-  if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
   {
     // Sec+1.0 is a toggle, so we need to know current light state (if we care)
     if (!check || g_status.light != GDO_LIGHT_STATE_OFF)
@@ -1015,7 +1015,7 @@ esp_err_t gdo_lock(void)
     return ESP_OK;
   }
 
-  if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
   {
     return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
   }
@@ -1037,7 +1037,7 @@ esp_err_t gdo_unlock(void)
     return ESP_OK;
   }
 
-  if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
   {
     return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
   }
@@ -1435,7 +1435,7 @@ done:
     g_status.synced = synced;
 
     if (synced) {
-        if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+        if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL) {
             g_status.toggle_only = true;
         }
     } else if (!g_protocol_forced) {
@@ -2304,7 +2304,7 @@ static void gdo_main_task(void *arg)
             --rx_pending;
           }
         }
-        else if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+        else if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
         {
           ESP_LOGV(TAG, "RX Secplus V1 data packet; %u bytes", rx_packet_size);
           int bytes_read = uart_read_bytes(g_config.uart_num, rx_buffer + rx_buf_index, rx_packet_size, 0);
@@ -2438,9 +2438,8 @@ static void gdo_main_task(void *arg)
         else if (g_status.protocol != GDO_PROTOCOL_DRY_CONTACT)
         {
           // if dry contact then last_tx_time and send command is irrelevant
-          if ((g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) && (tx_message.cmd == (gdo_command_t)V1_CMD_QUERY_DOOR_STATUS ||
-                                                                 tx_message.cmd == (gdo_command_t)V1_CMD_QUERY_OTHER_STATUS ||
-                                                                 tx_message.cmd == (gdo_command_t)V1_CMD_OBSTRUCTION))
+          if ((g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL) &&
+              (tx_message.cmd == (gdo_command_t)V1_CMD_QUERY_DOOR_STATUS || tx_message.cmd == (gdo_command_t)V1_CMD_QUERY_OTHER_STATUS || tx_message.cmd == (gdo_command_t)V1_CMD_OBSTRUCTION))
           {
             // Log verbose if query or obstruction request, as they are sent as part of wall panel emulation and would fill up the log
             ESP_LOGV(TAG, "Sent command: %s", v1_cmd_to_string(tx_message.cmd));
@@ -2658,8 +2657,7 @@ static void update_door_state(const gdo_door_state_t door_state)
     {
       // V1 doors with dry-contact sensors are susceptible to wire noise causing brief
       // spurious stopped signals. Debounce required.
-      if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 ||
-          g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
+      if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
       {
         uint32_t time_moving_ms = (uint32_t)(esp_timer_get_time() / 1000) - g_door_start_moving_ms;
         if (time_moving_ms > 500)
@@ -2722,7 +2720,7 @@ static void update_door_state(const gdo_door_state_t door_state)
   // so the sync task never reads a stale UNKNOWN state.
   if (previous_door_state == GDO_DOOR_STATE_UNKNOWN &&
       door_state != GDO_DOOR_STATE_UNKNOWN &&
-      (g_status.protocol == GDO_PROTOCOL_UNKNOWN || (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)) &&
+      (g_status.protocol == GDO_PROTOCOL_UNKNOWN || (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)) &&
       gdo_sync_task_handle)
   {
     xTaskNotifyGive(gdo_sync_task_handle);
@@ -2803,7 +2801,7 @@ inline static esp_err_t send_door_action(gdo_door_action_t action)
   {
     return send_door_action_dc(action);
   }
-  else if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+  else if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 || g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
   {
     return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_DOOR_PRESS);
   }
