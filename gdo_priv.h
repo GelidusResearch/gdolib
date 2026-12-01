@@ -259,6 +259,10 @@ extern "C"
     extern const char *gdo_light_action_str[];
     extern const char *gdo_lock_action_str[];
     extern const char *gdo_protocol_type_str[];
+    extern const char *gdo_contact_type_str[];
+
+    // Declaring this to_string function here rather than in gdo.h because the contact values are only used internally.
+    extern const char *gdo_contact_type_to_string(gdo_contact_type_t contact);
 
 #ifdef __cplusplus
 }

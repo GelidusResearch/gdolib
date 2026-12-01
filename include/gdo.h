@@ -213,22 +213,23 @@ extern "C"
     } gdo_status_t;
 
     typedef struct
-    {
-        uart_port_t uart_num;             // UART port number
-        bool obst_from_status;            // Use obstruction status from status message
-        bool invert_uart;                 // Invert UART signal
-        bool obst_invert;                 // Invert obstruction input pin logic
-        gpio_num_t uart_tx_pin;           // UART TX pin
-        gpio_num_t uart_rx_pin;           // UART RX pin
-        gpio_num_t obst_in_pin;           // Obstruction input pin
-        gpio_num_t dc_open_pin;           // dry contact open sensor input pin
-        gpio_num_t dc_close_pin;          // dry contact close sensor input pin
-        gpio_num_t dc_toggle_pin;         // dry contact light toggle input pin
-        gpio_num_t dc_discrete_open_pin;  // dry contact open door output pin
-        gpio_num_t dc_discrete_close_pin; // dry contact close door output pin
-        uint32_t dc_debounce_ms;          // dry contact debounce timer duration in milliseconds.
-        uint32_t dc_pulse_width_ms;       // dry contact trigger pulse width in milliseconds (0 = use default 250ms).
-    } gdo_config_t;
+    {                                     // DIRECTION |          | SEC+ PROTOCOLS              | DRY CONTACT           |
+        uart_port_t uart_num;             //           | required | h/w UART to use             | unused                | UART port number
+        bool obst_from_status;            // input     | optional | get status from GDO msgs    | get obs from GDO msgs | obst_from_status must be true if obst_in_pin is GPIO_NUM_NC
+        bool invert_uart;                 //           | optional | Invert UART signal          | unused                |
+        bool obst_invert;                 // input     | optional | Invert obst pin logic       | Invert obst pin logic |
+        gpio_num_t uart_tx_pin;           // output    | required | UART TX pin                 | pulse to toggle door  |
+        gpio_num_t uart_rx_pin;           // input     | required | UART RX pin                 | unused                |
+        gpio_num_t obst_in_pin;           // input     | optional | GDO sensor                  | GDO sensor            | Obstruction input pin, must not be GPIO_NUM_NC if obst_from_status is false
+        gpio_num_t dc_open_pin;           // input     | optional | pulse to open door          | door open sensor      | dry contact open sensor or door open momentary switch
+        gpio_num_t dc_close_pin;          // input     | optional | pulse to close door         | door close sensor     | dry contact close sensor or door close momentary switch
+        gpio_num_t dc_toggle_pin;         // input     | optional | pulse to toggle light       | Unused                | light toggle momentary switch
+        gpio_num_t dc_discrete_open_pin;  // output    | optional | provides door status        | pulse to open door    |
+        gpio_num_t dc_discrete_close_pin; // output    | optional | provides obstruction status | pulse to close door   |
+        uint32_t dc_debounce_ms;          // input     | optional | dry contact debounce timer duration in milliseconds, defaults to 50ms.
+        uint32_t dc_pulse_width_ms;       // output    | optional | dry contact trigger pulse width in milliseconds, defaults to 250ms.
+    } gdo_config_t;                       //                        required GPIO pins must not be set to GPIO_NUM_NC
+                                          //                        optional GPIO pins must be set to GPIO_NUM_NC if not supported by the hardware.
 
 #define GDO_PAIRED_DEVICE_COUNT_UNKNOWN 0xff
 
