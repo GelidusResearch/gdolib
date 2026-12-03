@@ -38,7 +38,6 @@ static void door_position_sync_timer_cb(void *arg);
 static void scheduled_cmd_timer_cb(void *arg);
 static void scheduled_event_timer_cb(void *arg);
 static void obst_timer_cb(void *arg);
-static void obst_test_pulse_timer_cb(void *arg);
 static void tof_timer_cb(void *arg);
 static void get_paired_devices(gdo_paired_device_type_t type);
 static void update_light_state(gdo_light_state_t light_state);
@@ -106,8 +105,6 @@ static gdo_status_t g_status = {
     .last_move_direction = GDO_DOOR_STATE_UNKNOWN,
     .tof_timer_active = false,
     .tof_timer_usecs = 250000,
-    .obst_test_pulse_timer_active = false,
-    .obst_test_pulse_timer_usecs = 50000,
     .auto_light_enabled = false,
     .vehicle_parked_threshold = 100,
     .vehicle_parked_threshold_variance = 5,
@@ -128,7 +125,6 @@ static esp_timer_handle_t motion_detect_timer;
 static esp_timer_handle_t door_position_sync_timer;
 static esp_timer_handle_t obst_timer;
 static esp_timer_handle_t tof_timer;
-static esp_timer_handle_t obst_test_pulse_timer;
 static esp_timer_handle_t v1_status_timer;
 static void *g_user_cb_arg;
 static uint32_t g_tx_delay_ms = GDO_MIN_COMMAND_INTERVAL_MS;
@@ -155,6 +151,10 @@ static DoorHistory closeHistory = {GDO_MAX_HISTORY, 0, {0}};
 #define OPEN_HISTORY(n) (openHistory.duration[(openHistory.count + GDO_MAX_HISTORY - (n)) % GDO_MAX_HISTORY])
 #define CLOSE_HISTORY(n) (closeHistory.duration[(closeHistory.count + GDO_MAX_HISTORY - (n)) % GDO_MAX_HISTORY])
 
+#define PROTOCOL_IS_UNKNOWN(p) ((p) == GDO_PROTOCOL_UNKNOWN)
+#define PROTOCOL_IS_DRY_CONTACT(p) ((p) == GDO_PROTOCOL_DRY_CONTACT) // TODO / MAYBE? add GDO_PROTOCOL_DRY_CONTACT_WITH_ENCODER
+#define PROTOCOL_IS_SEC_PLUS_V1(p) (((p) == GDO_PROTOCOL_SEC_PLUS_V1) || ((p) == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL))
+#define PROTOCOL_IS_SEC_PLUS_V2(p) ((p) == GDO_PROTOCOL_SEC_PLUS_V2)
 
 /******************************* PUBLIC API FUNCTIONS **********************************/
 
@@ -169,15 +169,25 @@ esp_err_t gdo_init(const gdo_config_t *config)
 {
   esp_err_t err = ESP_OK;
 
-  if (!config || config->uart_num >= UART_NUM_MAX ||
-      config->uart_tx_pin >= GPIO_NUM_MAX ||
-      config->uart_rx_pin >= GPIO_NUM_MAX ||
-      config->obst_in_pin >= GPIO_NUM_MAX ||
-      config->obst_tp_pin >= GPIO_NUM_MAX ||
-      config->dc_open_pin >= GPIO_NUM_MAX ||
-      config->dc_close_pin >= GPIO_NUM_MAX ||
-      config->dc_discrete_open_pin >= GPIO_NUM_MAX ||
-      config->dc_discrete_close_pin >= GPIO_NUM_MAX)
+  if (!config)
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+// We allow GPIO_NUM_NC for optional pins, indicating that the pin is disabled.
+#define GPIO_IS_VALID_OUTPUT_GPIO_OR_NC(pin) ((pin) == GPIO_NUM_NC || GPIO_IS_VALID_OUTPUT_GPIO(pin))
+#define GPIO_IS_VALID_GPIO_OR_NC(pin) ((pin) == GPIO_NUM_NC || GPIO_IS_VALID_GPIO(pin))
+
+  const bool gpio_pins_valid = GPIO_IS_VALID_OUTPUT_GPIO(config->uart_tx_pin) &&                  // required
+                               GPIO_IS_VALID_GPIO(config->uart_rx_pin) &&                         // required
+                               GPIO_IS_VALID_GPIO_OR_NC(config->obst_in_pin) &&                   // optional
+                               GPIO_IS_VALID_GPIO_OR_NC(config->dc_open_pin) &&                   // optional
+                               GPIO_IS_VALID_GPIO_OR_NC(config->dc_close_pin) &&                  // optional
+                               GPIO_IS_VALID_GPIO_OR_NC(config->dc_toggle_pin) &&                 // optional
+                               GPIO_IS_VALID_OUTPUT_GPIO_OR_NC(config->dc_discrete_open_pin) &&   // optional
+                               GPIO_IS_VALID_OUTPUT_GPIO_OR_NC(config->dc_discrete_close_pin);    // optional
+
+  if (!gpio_pins_valid || config->uart_num >= UART_NUM_MAX)
   {
     return ESP_ERR_INVALID_ARG;
   }
@@ -189,9 +199,28 @@ esp_err_t gdo_init(const gdo_config_t *config)
 
   g_config = *config;
 
+#ifndef GDO_ALLOW_GPIO_NUM_0
+  // If user has not explicitly allowed GPIO_NUM_0, treat it as GPIO_NUM_NC for optional pins.
+  if (g_config.obst_in_pin == 0)
+    g_config.obst_in_pin = GPIO_NUM_NC;
+  if (g_config.dc_open_pin == 0)
+    g_config.dc_open_pin = GPIO_NUM_NC;
+  if (g_config.dc_close_pin == 0)
+    g_config.dc_close_pin = GPIO_NUM_NC;
+  if (g_config.dc_toggle_pin == 0)
+    g_config.dc_toggle_pin = GPIO_NUM_NC;
+  if (g_config.dc_discrete_open_pin == 0)
+    g_config.dc_discrete_open_pin = GPIO_NUM_NC;
+  if (g_config.dc_discrete_close_pin == 0)
+    g_config.dc_discrete_close_pin = GPIO_NUM_NC;
+#endif // GDO_ALLOW_GPIO_NUM_0
+
   // Initialize a default dry contact debounce if not set.
   if (g_config.dc_debounce_ms == 0)
     g_config.dc_debounce_ms = GDO_DRY_CONTACT_DEBOUNCE_MS;
+  // Initialize a default dry contact pulse width if not set.
+  if (g_config.dc_pulse_width_ms == 0)
+    g_config.dc_pulse_width_ms = GDO_DRY_CONTACT_PULSE_WIDTH_MS;
 
   esp_timer_create_args_t timer_args = {.callback = motion_detect_timer_cb,
                                         .arg = NULL,
@@ -213,7 +242,7 @@ esp_err_t gdo_init(const gdo_config_t *config)
     return err;
   }
 
-  if (!g_config.obst_from_status && g_config.obst_in_pin > 0)
+  if (!g_config.obst_from_status && g_config.obst_in_pin != GPIO_NUM_NC)
   {
     // obst_invert flips the idle/pull direction and the edge we interrupt on so an
     // inverted obstruction sensor (idle low, pulses high) is treated the same as the
@@ -265,13 +294,13 @@ esp_err_t gdo_init(const gdo_config_t *config)
       return err;
     }
   }
-  else if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT && g_config.obst_in_pin <= 0 && !g_config.obst_from_status)
+  else if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol) && g_config.obst_in_pin == GPIO_NUM_NC && !g_config.obst_from_status)
   {
     // dry contact protocol requires either obstruction sensor input pin or obst_from_status
     ESP_LOGE(TAG, "Failed to initialize GDOLIB... dry contact protocol requires either obstruction sensor GPIO pin or obst_from_status enabled");
     return ESP_FAIL;
   }
-  else if (g_config.dc_close_pin > 0 || g_config.dc_open_pin > 0)
+  else if (g_config.dc_close_pin != GPIO_NUM_NC || g_config.dc_open_pin != GPIO_NUM_NC || g_config.dc_toggle_pin != GPIO_NUM_NC)
   {
     // we need to install gpio isr service for later use
     err = gpio_install_isr_service(GDO_ISR_PRIORITY);
@@ -295,43 +324,10 @@ esp_err_t gdo_init(const gdo_config_t *config)
     }
   }
 
-  if (g_config.obst_tp_pin > 0)
+  if (g_config.dc_discrete_open_pin != GPIO_NUM_NC)
   {
-    gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << g_config.obst_tp_pin),
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    esp_err_t err = gpio_config(&io_conf); // Configure the GPIO pin
-    if (err != ESP_OK)
-    {
-      return err;
-    }
-  }
-
-  if (g_status.obst_test_pulse_timer_active)
-  {
-    timer_args.callback = obst_test_pulse_timer_cb;
-    timer_args.arg = (void *)&g_status;
-    timer_args.dispatch_method = ESP_TIMER_TASK;
-    timer_args.name = "obst_test_pulse_timer";
-    err = esp_timer_create(&timer_args, &obst_test_pulse_timer);
-    err = esp_timer_start_periodic(obst_test_pulse_timer, g_status.obst_test_pulse_timer_usecs);
-    if (err != ESP_OK)
-    {
-      return err;
-    }
-  }
-
-  if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
-  {
-    // Need to setup the pins we will use for dry-contact output
-    gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << g_config.uart_tx_pin) |
-                        ((g_config.dc_discrete_open_pin) ? (1ULL << g_config.dc_discrete_open_pin) : 0) |
-                        ((g_config.dc_discrete_close_pin) ? (1ULL << g_config.dc_discrete_close_pin) : 0),
+     gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << g_config.dc_discrete_open_pin),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -341,23 +337,58 @@ esp_err_t gdo_init(const gdo_config_t *config)
     err = gpio_config(&io_conf);
     if (err != ESP_OK)
     {
-      ESP_LOGE(TAG, "Failed to configure dry-contact GPIO output pins");
+      ESP_LOGE(TAG, "Failed to configure discrete open GPIO output pins");
+      return err;
+    }
+    gpio_set_level(g_config.dc_discrete_open_pin, 0);
+  }
+
+  if (g_config.dc_discrete_close_pin != GPIO_NUM_NC)
+  {
+     gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << g_config.dc_discrete_close_pin),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+
+    err = gpio_config(&io_conf);
+    if (err != ESP_OK)
+    {
+      ESP_LOGE(TAG, "Failed to configure discrete close GPIO output pins");
+      return err;
+    }
+    gpio_set_level(g_config.dc_discrete_close_pin, 0);
+  }
+
+  if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
+  {
+    // Need to setup the pins we will use for dry-contact output
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << g_config.uart_tx_pin),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+
+    err = gpio_config(&io_conf);
+    if (err != ESP_OK)
+    {
+      ESP_LOGE(TAG, "Failed to configure UART TX dry-contact GPIO output pins");
       return err;
     }
     // Ensure TX pin (relay drive) starts LOW (MOSFET off) before any pulse.
     gpio_set_level(g_config.uart_tx_pin, 0);
-    if (g_config.dc_discrete_open_pin)
-      gpio_set_level(g_config.dc_discrete_open_pin, 0);
-    if (g_config.dc_discrete_close_pin)
-      gpio_set_level(g_config.dc_discrete_close_pin, 0);
   }
   else
   {
     // dry contact does not require serial comms
     // Begin in secplus protocol v1 as its the easiest to detect.
     // Reset pins to a known state before configuring the UART peripheral
-    gpio_reset_pin((gpio_num_t)g_config.uart_tx_pin);
-    gpio_reset_pin((gpio_num_t)g_config.uart_rx_pin);
+    gpio_reset_pin(g_config.uart_tx_pin);
+    gpio_reset_pin(g_config.uart_rx_pin);
 
     uart_config_t uart_config = {
         .baud_rate = 1200,
@@ -485,13 +516,6 @@ esp_err_t gdo_deinit(void)
     tof_timer = NULL;
   }
 
-  if (obst_test_pulse_timer)
-  {
-    esp_timer_stop(obst_test_pulse_timer);
-    esp_timer_delete(obst_test_pulse_timer);
-    obst_test_pulse_timer = NULL;
-  }
-
   g_protocol_forced = false;
   g_status.synced = false;
   g_status.protocol = GDO_PROTOCOL_UNKNOWN;
@@ -589,9 +613,8 @@ esp_err_t gdo_start(gdo_event_callback_t event_callback, void *user_arg)
     }
   }
 
-  if (g_config.dc_open_pin > 0)
+  if (g_config.dc_open_pin != GPIO_NUM_NC)
   {
-    // Test for > 0 even though zero is valid GPIO pin, but for GDO use case, we require pin to be > 0
     static gdo_contact_t info;
     info.contact = GDO_CONTACT_DOOR_OPEN;
     info.pin = g_config.dc_open_pin;
@@ -606,9 +629,8 @@ esp_err_t gdo_start(gdo_event_callback_t event_callback, void *user_arg)
     }
   }
 
-  if (g_config.dc_close_pin > 0)
+  if (g_config.dc_close_pin != GPIO_NUM_NC)
   {
-    // Test for > 0 even though zero is valid GPIO pin, but for GDO use case, we require pin to be > 0
     static gdo_contact_t info;
     info.contact = GDO_CONTACT_DOOR_CLOSE;
     info.pin = g_config.dc_close_pin;
@@ -617,6 +639,22 @@ esp_err_t gdo_start(gdo_event_callback_t event_callback, void *user_arg)
     if (xTaskCreate(gdo_contact_task, "gdo_close_ISR", GDO_TASK_STACK_SIZE, &info, GDO_TASK_PRIORITY_HIGH, &gdo_contact_task_handle[GDO_CONTACT_DOOR_CLOSE - 1]) != pdPASS)
 #else
     if (xTaskCreatePinnedToCore(gdo_contact_task, "gdo_close_ISR", GDO_TASK_STACK_SIZE, &info, GDO_TASK_PRIORITY_HIGH, &gdo_contact_task_handle[GDO_CONTACT_DOOR_CLOSE - 1], 0) != pdPASS)
+#endif
+    {
+      return ESP_ERR_NO_MEM;
+    }
+  }
+
+  if (g_config.dc_toggle_pin != GPIO_NUM_NC)
+  {
+    static gdo_contact_t info;
+    info.contact = GDO_CONTACT_DOOR_TOGGLE;
+    info.pin = g_config.dc_toggle_pin;
+    // High priority as it needs to handle in real time, pin to CPU 1 so does not share with HomeKit/WiFi/mdns/etc.
+#if defined(CONFIG_FREERTOS_UNICORE) || defined(NO_CORE_PINNING)
+    if (xTaskCreate(gdo_contact_task, "gdo_toggle_ISR", GDO_TASK_STACK_SIZE, &info, GDO_TASK_PRIORITY_HIGH, &gdo_contact_task_handle[GDO_CONTACT_DOOR_TOGGLE - 1]) != pdPASS)
+#else
+    if (xTaskCreatePinnedToCore(gdo_contact_task, "gdo_toggle_ISR", GDO_TASK_STACK_SIZE, &info, GDO_TASK_PRIORITY_HIGH, &gdo_contact_task_handle[GDO_CONTACT_DOOR_TOGGLE - 1], 0) != pdPASS)
 #endif
     {
       return ESP_ERR_NO_MEM;
@@ -923,7 +961,11 @@ esp_err_t gdo_light_on_check(bool check)
 {
   esp_err_t err = ESP_OK;
 
-  if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+  if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
+  {
+    err = ESP_ERR_NOT_SUPPORTED;
+  }
+  else if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
   {
     // Sec+1.0 is a toggle, so we need to know current light state (if we care)
     if (!check || g_status.light != GDO_LIGHT_STATE_ON)
@@ -962,7 +1004,11 @@ esp_err_t gdo_light_off_check(bool check)
 {
   esp_err_t err = ESP_OK;
 
-  if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+  if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
+  {
+    err = ESP_ERR_NOT_SUPPORTED;
+  }
+  else if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
   {
     // Sec+1.0 is a toggle, so we need to know current light state (if we care)
     if (!check || g_status.light != GDO_LIGHT_STATE_OFF)
@@ -1025,7 +1071,7 @@ esp_err_t gdo_lock(void)
     return ESP_OK;
   }
 
-  if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+  if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
   {
     return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
   }
@@ -1047,7 +1093,7 @@ esp_err_t gdo_unlock(void)
     return ESP_OK;
   }
 
-  if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+  if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
   {
     return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
   }
@@ -1310,7 +1356,7 @@ esp_err_t gdo_set_min_command_interval(uint32_t ms)
 static void gdo_sync_task(void *arg)
 {
   bool synced = true;
-  if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
+  if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
   {
     ESP_LOGI(TAG, "SYNC TASK: Dry contact protocol, no sync needed");
     goto done;
@@ -1445,7 +1491,7 @@ done:
     g_status.synced = synced;
 
     if (synced) {
-        if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+        if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol)) {
             g_status.toggle_only = true;
         }
     } else if (!g_protocol_forced) {
@@ -1542,19 +1588,6 @@ static void obst_timer_cb(void *arg)
     ESP_LOGI(TAG, "obst_timer: updating obstruction to %d", obs_state);
     update_obstruction_state(obs_state);
   }
-}
-
-/**
- * @brief obst test pulse timer callback.
- * @details Optional, tiggers on a 50ms interval timer on the preconfigured output pin.
- * The callback is tasked with generating a 50ms square wave pulse on the obst test pin.
- * The pulse is used to test the obstruction sensor
- */
-inline static void obst_test_pulse_timer_cb(void *arg)
-{
-  static bool last_set_value = false;
-  last_set_value = !last_set_value;
-  gpio_set_level(g_config.obst_tp_pin, last_set_value);
 }
 
 /**
@@ -1772,7 +1805,7 @@ static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd)
  * @param pin The GPIO pin number
  * @return ESP_OK on success, or return code from queue_command()
  */
-static esp_err_t gdo_dc_toggle_pin(gpio_num_t pin)
+static esp_err_t gdo_dc_pulse_pin(gpio_num_t pin)
 {
   esp_err_t err = queue_command(pin, 1, 0, 0);
   if (err == ESP_OK)
@@ -1782,8 +1815,7 @@ static esp_err_t gdo_dc_toggle_pin(gpio_num_t pin)
         .door_cmd = false,
         .nibble = 0,
     };
-    uint32_t pulse_us = (g_config.dc_pulse_width_ms > 0 ? g_config.dc_pulse_width_ms : GDO_DRY_CONTACT_PULSE_WIDTH_MS) * 1000;
-    return schedule_command(&args, pulse_us);
+    return schedule_command(&args, g_config.dc_pulse_width_ms * 1000);
   }
   return err;
 }
@@ -1825,7 +1857,7 @@ static esp_err_t queue_command(gdo_command_t command, uint8_t nibble,
 
   // if we are here without a protocol defined then V1 testing failed, proceed
   // with v2
-  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2)
+  if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol))
   {
     uint64_t cmd = command;
     uint64_t fixed = ((cmd & ~0xff) << 24) | g_status.client_id;
@@ -1840,7 +1872,7 @@ static esp_err_t queue_command(gdo_command_t command, uint8_t nibble,
 
     g_status.rolling_code = (g_status.rolling_code + 1) & 0xfffffff;
   }
-  else if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
+  else if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
   {
     message.packet[0] = command;
     message.packet[1] = nibble; // what to set pin too
@@ -1870,7 +1902,7 @@ static esp_err_t transmit_packet(uint8_t *packet)
 {
   esp_err_t err = ESP_OK;
 
-  if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2)
+  if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol))
   {
     // The packet transmission needs to start with a break, which is a low
     // signal for approximately 13 bit times. Since the UART driver does not
@@ -1920,7 +1952,7 @@ static esp_err_t transmit_packet(uint8_t *packet)
     // flush the rx buffer since it will now have the data we just sent.
     err = uart_flush_input(g_config.uart_num);
   }
-  else if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
+  else if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
   {
     // packet[0] is the GPIO pin number
     // packet[1] is what to set the pin to.
@@ -2227,7 +2259,7 @@ static void gdo_main_task(void *arg)
       {
       case UART_BREAK:
         // All messages from the GDO start with a break if using V2 protocol.
-        if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2)
+        if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol))
         {
           ++rx_pending;
         }
@@ -2236,7 +2268,7 @@ static void gdo_main_task(void *arg)
       {
         uint16_t rx_packet_size = event.uart_event.size;
         // Only auto-detect protocol if not already determined
-        if (g_status.protocol == GDO_PROTOCOL_UNKNOWN)
+        if (PROTOCOL_IS_UNKNOWN(g_status.protocol))
         {
           if (rx_packet_size == 2)
           {
@@ -2255,7 +2287,7 @@ static void gdo_main_task(void *arg)
           }
         }
 
-        if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2)
+        if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol))
         {
           if (!rx_pending)
           {
@@ -2327,7 +2359,7 @@ static void gdo_main_task(void *arg)
             --rx_pending;
           }
         }
-        else if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+        else if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
         {
           ESP_LOGV(TAG, "RX Secplus V1 data packet; %u bytes", rx_packet_size);
           int bytes_read = uart_read_bytes(g_config.uart_num, rx_buffer + rx_buf_index, rx_packet_size, 0);
@@ -2455,22 +2487,21 @@ static void gdo_main_task(void *arg)
 
         if (err != ESP_OK)
         {
-          ESP_LOGE(TAG, "Failed to TX message: %s - %s", g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ? cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd), esp_err_to_name(err));
+          ESP_LOGE(TAG, "Failed to TX message: %s - %s", PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol) ? cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd), esp_err_to_name(err));
           // TODO: send message to app about the failure
         }
         else if (g_status.protocol != GDO_PROTOCOL_DRY_CONTACT)
         {
           // if dry contact then last_tx_time and send command is irrelevant
-          if ((g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) && (tx_message.cmd == (gdo_command_t)V1_CMD_QUERY_DOOR_STATUS ||
-                                                                 tx_message.cmd == (gdo_command_t)V1_CMD_QUERY_OTHER_STATUS ||
-                                                                 tx_message.cmd == (gdo_command_t)V1_CMD_OBSTRUCTION))
+          if ((PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol)) &&
+              (tx_message.cmd == (gdo_command_t)V1_CMD_QUERY_DOOR_STATUS || tx_message.cmd == (gdo_command_t)V1_CMD_QUERY_OTHER_STATUS || tx_message.cmd == (gdo_command_t)V1_CMD_OBSTRUCTION))
           {
             // Log verbose if query or obstruction request, as they are sent as part of wall panel emulation and would fill up the log
             ESP_LOGV(TAG, "Sent command: %s", v1_cmd_to_string(tx_message.cmd));
           }
           else
           {
-            ESP_LOGI(TAG, "Sent command: %s", g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ? cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd));
+            ESP_LOGI(TAG, "Sent command: %s", PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol) ? cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd));
           }
           last_tx_time = esp_timer_get_time() / 1000;
         }
@@ -2681,8 +2712,7 @@ static void update_door_state(const gdo_door_state_t door_state)
     {
       // V1 doors with dry-contact sensors are susceptible to wire noise causing brief
       // spurious stopped signals. Debounce required.
-      if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1 ||
-          g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL)
+      if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
       {
         uint32_t time_moving_ms = (uint32_t)(esp_timer_get_time() / 1000) - g_door_start_moving_ms;
         if (time_moving_ms > 500)
@@ -2711,7 +2741,7 @@ static void update_door_state(const gdo_door_state_t door_state)
     else if (door_state == GDO_DOOR_STATE_CLOSED)
     {
       g_status.door_position = 10000;
-      if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 && g_status.door != GDO_DOOR_STATE_CLOSED)
+      if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol) && g_status.door != GDO_DOOR_STATE_CLOSED)
       {
         // Only update openings if status is changing to closed (ie, not steady state closed)
         get_openings();
@@ -2735,6 +2765,11 @@ static void update_door_state(const gdo_door_state_t door_state)
     previous_door_position = g_status.door_position;
     previous_door_target = g_status.door_target;
     send_event(GDO_CB_EVENT_DOOR_POSITION);
+    if (!PROTOCOL_IS_DRY_CONTACT(g_status.protocol) && g_config.dc_discrete_open_pin != GPIO_NUM_NC)
+    {
+      // we use the dc_discrete_open_pin to signal door open status when protocol is not dry-contact
+      gpio_set_level(g_config.dc_discrete_open_pin, door_state == GDO_DOOR_STATE_CLOSED ? 0 : 1);
+    }
   }
   else
   {
@@ -2744,8 +2779,7 @@ static void update_door_state(const gdo_door_state_t door_state)
   // Notify sync task once the door state is known during V1 detection, after g_status.door is updated
   // so the sync task never reads a stale UNKNOWN state.
   if (previous_door_state == GDO_DOOR_STATE_UNKNOWN &&
-      door_state != GDO_DOOR_STATE_UNKNOWN &&
-      (g_status.protocol == GDO_PROTOCOL_UNKNOWN || (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)) &&
+      door_state != GDO_DOOR_STATE_UNKNOWN && (PROTOCOL_IS_UNKNOWN(g_status.protocol) || PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol)) &&
       gdo_sync_task_handle)
   {
     xTaskNotifyGive(gdo_sync_task_handle);
@@ -2797,17 +2831,17 @@ inline static esp_err_t send_door_action_dc(gdo_door_action_t action)
   switch (action)
   {
   case GDO_DOOR_ACTION_OPEN:
-    if (g_config.dc_discrete_open_pin)
-      gdo_dc_toggle_pin(g_config.dc_discrete_open_pin);
-    gdo_dc_toggle_pin(g_config.uart_tx_pin);
+    if (g_config.dc_discrete_open_pin != GPIO_NUM_NC)
+      gdo_dc_pulse_pin(g_config.dc_discrete_open_pin);
+    gdo_dc_pulse_pin(g_config.uart_tx_pin);
     break;
   case GDO_DOOR_ACTION_CLOSE:
-    if (g_config.dc_discrete_close_pin)
-      gdo_dc_toggle_pin(g_config.dc_discrete_close_pin);
-    gdo_dc_toggle_pin(g_config.uart_tx_pin);
+    if (g_config.dc_discrete_close_pin != GPIO_NUM_NC)
+      gdo_dc_pulse_pin(g_config.dc_discrete_close_pin);
+    gdo_dc_pulse_pin(g_config.uart_tx_pin);
     break;
   default:
-    gdo_dc_toggle_pin(g_config.uart_tx_pin);
+    gdo_dc_pulse_pin(g_config.uart_tx_pin);
     break;
   }
   return ESP_OK;
@@ -2822,11 +2856,11 @@ inline static esp_err_t send_door_action_dc(gdo_door_action_t action)
 inline static esp_err_t send_door_action(gdo_door_action_t action)
 {
   esp_err_t err = ESP_OK;
-  if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
+  if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
   {
     return send_door_action_dc(action);
   }
-  else if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1)
+  else if (PROTOCOL_IS_SEC_PLUS_V1(g_status.protocol))
   {
     return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_DOOR_PRESS);
   }
@@ -2898,6 +2932,11 @@ update_obstruction_state(gdo_obstruction_state_t obstruction_state)
       // We use queue event rather than send event to ensure that the callback
       // function is called from the main thread (same thread as all other callbacks).
       queue_event((gdo_event_t){GDO_EVENT_OBST});
+      if (!PROTOCOL_IS_DRY_CONTACT(g_status.protocol) && g_config.dc_discrete_close_pin != GPIO_NUM_NC)
+      {
+        // We use the dc_discrete_close_pin to signal obstruction state when protocol is not dry-contact
+        gpio_set_level(g_config.dc_discrete_close_pin, obstruction_state == GDO_OBSTRUCTION_STATE_CLEAR ? 0 : 1);
+      }
     }
   }
   else
@@ -2919,7 +2958,7 @@ inline static void update_learn_state(gdo_learn_state_t learn_state)
     ESP_LOGD(TAG, "Learn state: %s", gdo_learn_state_to_string(learn_state));
     g_status.learn = learn_state;
     send_event(GDO_CB_EVENT_LEARN);
-    if (learn_state == GDO_LEARN_STATE_INACTIVE && g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2)
+    if (learn_state == GDO_LEARN_STATE_INACTIVE && PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol))
     {
       get_paired_devices(GDO_PAIRED_DEVICE_TYPE_ALL);
     }
@@ -3051,7 +3090,7 @@ inline static void update_motion_state(gdo_motion_state_t motion_state)
     // function is called from the main thread (same thread as all other callbacks).
     queue_event((gdo_event_t){GDO_EVENT_MOTION_UPDATE});
 
-    if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 && motion_state == GDO_MOTION_STATE_DETECTED && g_status.light == GDO_LIGHT_STATE_OFF)
+    if (PROTOCOL_IS_SEC_PLUS_V2(g_status.protocol) && motion_state == GDO_MOTION_STATE_DETECTED && g_status.light == GDO_LIGHT_STATE_OFF)
     {
       // If motion detected and light is off, then request status to update light state (which may have turned on)
       get_status();
@@ -3294,25 +3333,6 @@ void gdo_set_obst_from_status(bool obst_status)
 }
 
 /**
- * @brief Set the obst test pulse interval timer value and enable/disable flag
- * @param interval the interval time in micro seconds
- * @param enabled the flag to enable or disable the timer on gdo_start
- * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the interval is less than 1000
- */
-esp_err_t gdo_set_obst_test_pulse_timer(uint32_t interval, bool enabled)
-{
-  esp_err_t err = ESP_OK;
-  if (interval < 1000) // prevent a race condition
-  {
-    ESP_LOGE(TAG, "Invalid interval, must be greater than 1000");
-    err = ESP_ERR_INVALID_ARG;
-  }
-  g_status.obst_test_pulse_timer_active = enabled;
-  g_status.obst_test_pulse_timer_usecs = interval;
-  return err;
-}
-
-/**
  * @brief Updates the local paired devices count and queues an event if it has
  * changed.
  * @param type The type of paired devices to update.
@@ -3497,9 +3517,9 @@ static void contact_debounce_timer_cb(void *arg)
     // state is stable and we can notify main GDO task.
     info->inDebounce = false;
     portEXIT_CRITICAL(&info->mux);
-    ESP_LOGD(TAG, "Level of pin %d (%s) is %d. Interrupts during debounce: %d (%ld.%03ldms)",
+    ESP_LOGD(TAG, "Level of pin %d (%s sensor) is %d. Interrupts during debounce: %d (%ld.%03ldms)",
              info->pin,
-             (info->pin == g_config.dc_open_pin) ? "open sensor" : "closed sensor",
+             gdo_contact_type_to_string(info->contact),
              pinLevel,
              count, bounceDuration / 1000UL, bounceDuration % 1000UL);
     decode_dry_contact(info->contact, pinLevel);
@@ -3511,9 +3531,9 @@ static void contact_debounce_timer_cb(void *arg)
     info->inDebounce = true;
     info->level = pinLevel;
     portEXIT_CRITICAL(&info->mux);
-    ESP_LOGD(TAG, "Debounce of pin %d (%s) not stable, wait for another %dms. Interrupts: %d (%ld.%03ldms)",
+    ESP_LOGD(TAG, "Debounce of pin %d (%s sensor) not stable, wait for another %dms. Interrupts: %d (%ld.%03ldms)",
              info->pin,
-             (info->pin == g_config.dc_open_pin) ? "open sensor" : "closed sensor",
+             gdo_contact_type_to_string(info->contact),
              g_config.dc_debounce_ms,
              count, bounceDuration / 1000UL, bounceDuration % 1000UL);
     esp_timer_start_once(info->debounceTimer, g_config.dc_debounce_ms * 1000);
@@ -3529,7 +3549,7 @@ static void gdo_contact_task(void *arg)
   gdo_contact_t *info = (gdo_contact_t *)arg;
   esp_err_t err = ESP_OK;
 
-  ESP_LOGI(TAG, "Initialize dry contact ISR and Task for pin: %d (%s)", info->pin, (info->pin == g_config.dc_open_pin) ? "open sensor" : "closed sensor");
+  ESP_LOGI(TAG, "Initialize dry contact ISR and Task for pin: %d (%s sensor)", info->pin, gdo_contact_type_to_string(info->contact));
 
   info->notifyTask = xTaskGetCurrentTaskHandle();
   info->level = UINT_MAX;
@@ -3581,7 +3601,7 @@ static void gdo_contact_task(void *arg)
   for (;;)
   {
     xTaskNotifyWait(0, 0, NULL, portMAX_DELAY);
-    ESP_LOGD(TAG, "Wake up for GPIO pin %d (%s), level is %d", info->pin, (info->pin == g_config.dc_open_pin) ? "open sensor" : "closed sensor", info->level);
+    ESP_LOGD(TAG, "Wake up for GPIO pin %d (%s sensor), level is %d", info->pin, gdo_contact_type_to_string(info->contact), info->level);
     esp_timer_stop(info->debounceTimer); // Just to be super safe, should not be active.
     esp_timer_start_once(info->debounceTimer, g_config.dc_debounce_ms * 1000);
   }
@@ -3589,61 +3609,37 @@ static void gdo_contact_task(void *arg)
 
 /**
  * @brief determine door state (open/opening/closing/closed) from dry contact states
+ * also handles door and light commands for non-dry-contact protocols.
  */
 void decode_dry_contact(gdo_contact_type_t contact, uint32_t level)
 {
-  static bool dryContactDoorOpen = false;
-  static bool dryContactDoorClose = false;
-  static bool previousDryContactDoorOpen = false;
-  static bool previousDryContactDoorClose = false;
+  static bool dryContactState[GDO_CONTACT_MAX] = {false};
+  static bool previousDryContactState[GDO_CONTACT_MAX] = {false};
 
-  if (contact == GDO_CONTACT_DOOR_OPEN)
-  {
-    if (level)
-    {
-      dryContactDoorOpen = false;
-      ESP_LOGD(TAG, "Open sensor released");
-    }
-    else
-    {
-      dryContactDoorOpen = true;
-      ESP_LOGD(TAG, "Open sensor pressed");
-    }
-  }
+  // record the current state of the dry contact pin
+  dryContactState[contact] = !level;
+  ESP_LOGD(TAG, "%s sensor %s", gdo_contact_type_to_string(contact), dryContactState[contact] ? "pressed" : "released");
 
-  if (contact == GDO_CONTACT_DOOR_CLOSE)
+  if (PROTOCOL_IS_DRY_CONTACT(g_status.protocol))
   {
-    if (level)
-    {
-      dryContactDoorClose = false;
-      ESP_LOGD(TAG, "Close sensor released");
-    }
-    else
-    {
-      dryContactDoorClose = true;
-      ESP_LOGD(TAG, "Close sensor pressed");
-    }
-  }
-
-  if (g_status.protocol == GDO_PROTOCOL_DRY_CONTACT)
-  {
-    if (dryContactDoorOpen)
+    // For dry contact the open and close sensors determine the door state. and the light toggle sensor is ignored
+    if (dryContactState[GDO_CONTACT_DOOR_OPEN])
     {
       update_door_state(GDO_DOOR_STATE_OPEN);
     }
 
-    if (dryContactDoorClose)
+    if (dryContactState[GDO_CONTACT_DOOR_CLOSE])
     {
       update_door_state(GDO_DOOR_STATE_CLOSED);
     }
 
-    if (!dryContactDoorClose && !dryContactDoorOpen)
+    if (!dryContactState[GDO_CONTACT_DOOR_CLOSE] && !dryContactState[GDO_CONTACT_DOOR_OPEN])
     {
-      if (previousDryContactDoorClose)
+      if (previousDryContactState[GDO_CONTACT_DOOR_CLOSE])
       {
         update_door_state(GDO_DOOR_STATE_OPENING);
       }
-      else if (previousDryContactDoorOpen)
+      else if (previousDryContactState[GDO_CONTACT_DOOR_OPEN])
       {
         update_door_state(GDO_DOOR_STATE_CLOSING);
       }
@@ -3655,23 +3651,27 @@ void decode_dry_contact(gdo_contact_type_t contact, uint32_t level)
   }
   else
   {
-    // Dry contacts are repurposed as optional door open/close when we
-    // are using Sec+ 1.0 or Sec+ 2.0 door control type. You must call gdo_init() with
-    // values set for dc_open_pin and dc_close_pin in the config struct.
-    if (dryContactDoorOpen)
+    // For non-dry-contact protocols, a pulse on the pins requests a door action.
+    switch (contact)
     {
-      gdo_door_open();
-      dryContactDoorOpen = false;
-    }
-
-    if (dryContactDoorClose)
-    {
-
-      gdo_door_close();
-      dryContactDoorClose = false;
+    case GDO_CONTACT_DOOR_OPEN:
+      if (dryContactState[contact] && !previousDryContactState[contact])
+        gdo_door_open();
+      break;
+    case GDO_CONTACT_DOOR_CLOSE:
+      if (dryContactState[contact] && !previousDryContactState[contact])
+        gdo_door_close();
+      break;
+    case GDO_CONTACT_DOOR_TOGGLE:
+      if (dryContactState[contact] && !previousDryContactState[contact])
+        gdo_light_toggle();
+      break;
+    default:
+      ESP_LOGD(TAG, "Ignoring pulse on %s sensor for non-dry-contact protocol", gdo_contact_type_to_string(contact));
+      break;
     }
   }
 
-  previousDryContactDoorOpen = dryContactDoorOpen;
-  previousDryContactDoorClose = dryContactDoorClose;
+  // update the previous state of the dry contact pin for the next call
+  previousDryContactState[contact] = dryContactState[contact];
 }

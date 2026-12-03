@@ -193,7 +193,6 @@ extern "C"
         bool obst_override;                   // Used when the door opener has no obstruction sensors.
         bool obst_from_status;                // Obstruction state derived from status response
         bool tof_timer_active;                // ToF interval timer active
-        bool obst_test_pulse_timer_active;    // Obstruction test pulse output pin timer active
         bool auto_light_enabled;              // Motion-sensor auto-light control enabled
         uint16_t openings;                    // Number of openings
         uint16_t ttc_seconds;                 // Time to close in seconds
@@ -208,34 +207,38 @@ extern "C"
         uint32_t client_id;                   // Client ID
         uint32_t rolling_code;                // Rolling code
         uint32_t tof_timer_usecs;             // ToF interval timer microseconds used to triger TOF events
-        uint32_t obst_test_pulse_timer_usecs; // Obstruction test pulse output pin timer microseconds
         uint16_t motion_timeout_ms;           // Motion detection timeout duration in milliseconds
         uint8_t fw_major;                     // GDO firmware major version
         uint8_t fw_minor;                     // GDO firmware minor version
     } gdo_status_t;
 
     typedef struct
-    {
-        uart_port_t uart_num;             // UART port number
-        bool obst_from_status;            // Use obstruction status from status message
-        bool invert_uart;                 // Invert UART signal
-        bool obst_invert;                 // Invert obstruction input pin logic
-        gpio_num_t uart_tx_pin;           // UART TX pin
-        gpio_num_t uart_rx_pin;           // UART RX pin
-        gpio_num_t obst_in_pin;           // Obstruction input pin
-        gpio_num_t obst_tp_pin;           // Obstruction test pulse pin
-        gpio_num_t rf_tx_pin;             // RF TX pin
-        gpio_num_t rf_rx_pin;             // RF RX pin
-        gpio_num_t dc_open_pin;           // dry contact open sensor input pin
-        gpio_num_t dc_close_pin;          // dry contact close sensor input pin
-        gpio_num_t dc_toggle_pin;         // dry contact toggle input pin
-        gpio_num_t dc_discrete_open_pin;  // dry contact open door output pin
-        gpio_num_t dc_discrete_close_pin; // dry contact close door output pin
-        uint32_t dc_debounce_ms;          // dry contact debounce timer duration in milliseconds.
-        uint32_t dc_pulse_width_ms;       // dry contact trigger pulse width in milliseconds (0 = use default 250ms).
-    } gdo_config_t;
+    {                                     // DIRECTION |          | SEC+ PROTOCOLS              | DRY CONTACT           |
+        uart_port_t uart_num;             //           | required | h/w UART to use             | unused                | UART port number
+        bool obst_from_status;            // input     | optional | get status from GDO msgs    | get obs from GDO msgs | obst_from_status must be true if obst_in_pin is GPIO_NUM_NC
+        bool invert_uart;                 //           | optional | Invert UART signal          | unused                |
+        bool obst_invert;                 // input     | optional | Invert obst pin logic       | Invert obst pin logic |
+        gpio_num_t uart_tx_pin;           // output    | required | UART TX pin                 | pulse to toggle door  |
+        gpio_num_t uart_rx_pin;           // input     | required | UART RX pin                 | unused                |
+        gpio_num_t obst_in_pin;           // input     | optional | GDO sensor                  | GDO sensor            | Obstruction input pin, must not be GPIO_NUM_NC if obst_from_status is false
+        gpio_num_t dc_open_pin;           // input     | optional | pulse to open door          | door open sensor      | dry contact open sensor or door open momentary switch
+        gpio_num_t dc_close_pin;          // input     | optional | pulse to close door         | door close sensor     | dry contact close sensor or door close momentary switch
+        gpio_num_t dc_toggle_pin;         // input     | optional | pulse to toggle light       | Unused                | light toggle momentary switch
+        gpio_num_t dc_discrete_open_pin;  // output    | optional | provides door status        | pulse to open door    |
+        gpio_num_t dc_discrete_close_pin; // output    | optional | provides obstruction status | pulse to close door   |
+        uint32_t dc_debounce_ms;          // input     | optional | dry contact debounce timer duration in milliseconds, defaults to 50ms.
+        uint32_t dc_pulse_width_ms;       // output    | optional | dry contact trigger pulse width in milliseconds, defaults to 250ms.
+    } gdo_config_t;                       //                        required GPIO pins must not be set to GPIO_NUM_NC
+                                          //                        optional GPIO pins must be set to GPIO_NUM_NC if not supported by the hardware.
 
 #define GDO_PAIRED_DEVICE_COUNT_UNKNOWN 0xff
+
+#ifndef GDO_ALLOW_GPIO_NUM_0
+__attribute__((error("If you need GPIO_NUM_0, define GDO_ALLOW_GPIO_NUM_0 before including gdo.h, else use GPIO_NUM_NC to disable the pin")))
+gpio_num_t err_GPIO_NUM_0(void);
+
+#define GPIO_NUM_0 (err_GPIO_NUM_0())
+#endif
 
     /**
      * @brief Callback function for GDO events.
@@ -679,15 +682,6 @@ extern "C"
      * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the interval is less than 1000
      */
     esp_err_t gdo_set_tof_timer(uint32_t interval, bool enabled);
-
-    /**
-     * @brief Set the obst test pulse interval timer value and enable/disable flag
-     * @param interval the interval time in micro seconds
-     * @param enabled the flag to enable or disable the timer on gdo_start
-     * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the interval is less than 1000
-     * @note Init config->obst_tp_pin with the desired GPIO pin
-    */
-    esp_err_t gdo_set_obst_test_pulse_timer(uint32_t interval, bool enabled);
 
     /**
      * @brief Sets the vehicle parked threshold in cm
